@@ -90,23 +90,66 @@ jobs:
               sys.exit('bad second address')
 
           LIMIT = 95 * 1024 * 1024
+          # Downloaded in 8 MB pieces (Range). viva-gen's tunnel cut every answer at exactly 16 MB without an error
+          # (28 November 2026): long videos came to the archive cut off and would not play. A server that ignores
+          # Range sends the whole file at once, as before; an answer shorter than its Content-Length is continued.
+          CHUNK = 8 * 1024 * 1024
+          def fetch(address, start, end):
+              h = dict(src_headers)
+              h['Range'] = f'bytes={start}-{end}' if end is not None else f'bytes={start}-'
+              with urllib.request.urlopen(urllib.request.Request(address, headers=h), timeout=180) as r:
+                  body = r.read(LIMIT + 1)
+                  total = None
+                  m = re.search(r'/(\d+)$', r.headers.get('Content-Range') or '')
+                  if r.status == 206 and m:
+                      total = int(m.group(1))
+                  elif r.headers.get('Content-Length', '').isdigit():
+                      total = int(r.headers['Content-Length']) if r.status == 200 else None
+                  return r.status, body, total
+
           def download(address, label):
-              got = None
-              for attempt in range(1, 5):
+              got = b''
+              total = None
+              stalls = 0
+              while True:
                   try:
-                      with urllib.request.urlopen(urllib.request.Request(address, headers=src_headers), timeout=180) as r:
-                          got = r.read(LIMIT + 1)
-                      break
+                      status, body, t = fetch(address, len(got), len(got) + CHUNK - 1)
                   except Exception as e:
-                      print(f'{label} download try {attempt}: {type(e).__name__} {getattr(e, "code", "")}')
-                      time.sleep(5 * attempt)
+                      stalls += 1
+                      print(f'{label} download try {stalls}: {type(e).__name__} {getattr(e, "code", "")}')
+                      if stalls >= 5:
+                          break
+                      time.sleep(4 * stalls)
+                      continue
+                  if status == 200:
+                      # no Range support: the whole file in one answer (its start again)
+                      got, total = body, t
+                      if total and len(got) < total:
+                          print(f'{label}: the answer stopped at {len(got) // 1024} KB of {total // 1024} KB')
+                      break
+                  if not body:
+                      break
+                  got += body
+                  total = t or total
+                  stalls = 0
+                  if len(got) > LIMIT:
+                      sys.exit('file too big for the archive')
+                  if total and len(got) >= total:
+                      break
+                  if len(body) < CHUNK and not total:
+                      break
               if not got or len(got) < 500:
                   sys.exit(f'no file ({label})')
+              if total and len(got) < total:
+                  sys.exit(f'cut off: {len(got) // 1024} KB of {total // 1024} KB ({label})')
               if len(got) > LIMIT:
                   sys.exit('file too big for the archive')
-              print(f'{label}: downloaded {len(got) // 1024} KB')
+              print(f'{label}: downloaded {len(got) // 1024} KB' + (f' in pieces' if total and total > CHUNK else ''))
               return got
           data = download(url, 'file')
+          # an mp4 without its index ("moov") does not play anywhere: not stored, the server tries again itself
+          if kind == 'videos' and name.endswith('.mp4') and b'moov' not in data:
+              sys.exit('the video is cut off (no moov), not stored')
 
           if join and kind == 'videos':
               # the second part starts from the first one's last frame; a 0.35 s crossfade of picture and sound hides
