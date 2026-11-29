@@ -260,9 +260,49 @@ jobs:
               except Exception:
                   return 0
 
+          def put_git(path, content, message):
+              # the contents API refuses big files (a 48 MB video, 29 November 2026: HTTP 422); git itself takes
+              # files up to 100 MB. Only the tree of the last commit is fetched, no file contents.
+              import subprocess, tempfile
+              token = os.environ.get('ARCHIVE_TOKEN', '')
+              env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraheader',
+                         GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + base64.b64encode(f'x-access-token:{token}'.encode()).decode(),
+                         GIT_AUTHOR_NAME='neyrotok-uploader', GIT_AUTHOR_EMAIL='uploader@neyrotok.site',
+                         GIT_COMMITTER_NAME='neyrotok-uploader', GIT_COMMITTER_EMAIL='uploader@neyrotok.site')
+              def git(*args, cwd=None):
+                  r = subprocess.run(['git', *args], cwd=cwd, env=env, capture_output=True, timeout=600)
+                  return r.returncode, r.stdout.decode(errors='replace').strip()
+              with tempfile.TemporaryDirectory() as tmp:
+                  blob = os.path.join(tmp, 'blob')
+                  with open(blob, 'wb') as f:
+                      f.write(content)
+                  repo_dir = os.path.join(tmp, 'r')
+                  code, _ = git('clone', '-q', '--depth', '1', '--filter=blob:none', '--no-checkout', '--branch', branch,
+                                f'https://github.com/{repo}.git', repo_dir)
+                  if code != 0:
+                      print('git store: no clone')
+                      return False
+                  code, sha = git('hash-object', '-w', blob, cwd=repo_dir)
+                  for attempt in range(1, 6):
+                      git('read-tree', 'FETCH_HEAD' if attempt > 1 else 'HEAD', cwd=repo_dir)
+                      git('update-index', '--add', '--cacheinfo', f'100644,{sha},{path}', cwd=repo_dir)
+                      _, tree = git('write-tree', cwd=repo_dir)
+                      parent = 'FETCH_HEAD' if attempt > 1 else 'HEAD'
+                      _, commit = git('commit-tree', tree, '-p', parent, '-m', message, cwd=repo_dir)
+                      code, _ = git('push', '-q', 'origin', f'{commit}:refs/heads/{branch}', cwd=repo_dir)
+                      if code == 0:
+                          return True
+                      # someone stored another file meanwhile: take the new last commit and try again
+                      print(f'git store try {attempt}: push refused')
+                      git('fetch', '-q', '--depth', '1', '--filter=blob:none', 'origin', branch, cwd=repo_dir)
+                      time.sleep(2 * attempt)
+              return False
+
           def put(path, content, message):
               if call('GET', f'{path}?ref={branch}') == 200:
                   return True
+              if len(content) > 30 * 1024 * 1024:
+                  return put_git(path, content, message)
               for attempt in range(1, 8):
                   st = call('PUT', path, {'message': message, 'content': base64.b64encode(content).decode(), 'branch': branch})
                   if st in (200, 201):
@@ -270,6 +310,8 @@ jobs:
                   if call('GET', f'{path}?ref={branch}') == 200:
                       return True
                   print(f'store try {attempt}: HTTP {st}')
+                  if st == 422:
+                      return put_git(path, content, message)
                   time.sleep(3 * attempt)
               return False
 
