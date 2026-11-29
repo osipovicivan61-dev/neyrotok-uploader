@@ -28,8 +28,16 @@ jobs:
         with:
           sparse-checkout: wm
           persist-credentials: false
-      - name: Install the watermark script
+      # the packages (canvas, ffmpeg) are kept between runs: about 5 seconds less for each bot video
+      - name: Restore the watermark packages
+        id: wmcache
         if: ${{ github.event.client_payload.wm }}
+        uses: actions/cache@v4
+        with:
+          path: wm/node_modules
+          key: wm-${{ runner.os }}-${{ hashFiles('wm/package-lock.json') }}
+      - name: Install the watermark script
+        if: ${{ github.event.client_payload.wm && steps.wmcache.outputs.cache-hit != 'true' }}
         run: npm ci --prefix wm --no-audit --no-fund --silent
       - name: Store the file in the archive
         # the request's details are read from the event file, not passed as env: env values are shown in the log
@@ -278,7 +286,9 @@ jobs:
                       dst = os.path.join(tmp, 'out.mp4')
                       with open(src, 'wb') as f:
                           f.write(data)
-                      subprocess.run(['node', 'wm/mark.mjs', src, dst, nick, aspect], check=True, timeout=300)
+                      # the Discord server's file limit: the copy fits in a message and comes as a file, not a link
+                      max_bytes = str(max(0, int(wm.get('max') or 0)))
+                      subprocess.run(['node', 'wm/mark.mjs', src, dst, nick, aspect, max_bytes], check=True, timeout=300)
                       with open(dst, 'rb') as f:
                           marked = f.read()
                   if len(marked) > 1000:

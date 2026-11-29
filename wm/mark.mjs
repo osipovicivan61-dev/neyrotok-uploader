@@ -37,6 +37,7 @@ const probe = (file) =>
       const size = /Video:.*?\b(\d{2,5})x(\d{2,5})\b/.exec(text);
       const dur = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(text);
       const rate = /bitrate:\s*(\d+)\s*kb\/s/.exec(text);
+      const audio = /Audio:[^\n]*?(\d+)\s*kb\/s/.exec(text);
       let width = size ? Number(size[1]) : 0;
       let height = size ? Number(size[2]) : 0;
       if (/rotate\s*:\s*-?(90|270)|rotation of -?(90|270)/i.test(text)) [width, height] = [height, width];
@@ -45,6 +46,7 @@ const probe = (file) =>
         height,
         duration: dur ? Number(dur[1]) * 3600 + Number(dur[2]) * 60 + Number(dur[3]) : 0,
         kbps: rate ? Number(rate[1]) : 0,
+        audioKbps: audio ? Number(audio[1]) : /Audio:/.test(text) ? 160 : 0,
       });
     });
   });
@@ -78,7 +80,7 @@ const writeMarkFrames = (lay, right, dir, prefix) => {
  * Puts the mark on a video. input: the mp4 as a Buffer; user: the nick without "@"; onProgress(0..1).
  * Returns the new mp4 as a Buffer.
  */
-export async function watermarkVideo(input, user, aspectHint = '9:16', onProgress = () => {}) {
+export async function watermarkVideo(input, user, aspectHint = '9:16', onProgress = () => {}, opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nt_wm_'));
   const inPath = path.join(dir, 'in.mp4');
   const outPath = path.join(dir, 'out.mp4');
@@ -115,8 +117,14 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
       `[0:v][mr]overlay=x='if(eq(${C},2),${xRight(geo.sideRightBottom)},${xRight(geo.sideRightTop)})':y='if(eq(${C},0),${yTop},if(eq(${C},2),${yBottom},${yMid}))':eval=frame:shortest=1:enable='eq(mod(${C},2),0)'[o1]`,
       `[o1][ml]overlay=x=${xLeft}:y='if(eq(${C},1),${yMid},if(eq(${C},3),${yTop},${yBottom}))':eval=frame:shortest=1:enable='eq(mod(${C},2),1)',format=yuv420p[vout]`,
     ].join(';');
-    // about the source's own bitrate, so the file stays as light as the original (Discord takes up to 10 MB)
-    const kbps = p.kbps > 300 ? Math.round(p.kbps * 1.15) : 0;
+    // about the source's own bitrate, so the file stays as light as the original; with opts.maxBytes (the
+    // Discord server's file limit) the bitrate is also capped so the whole file fits and comes as a file, not a link
+    let kbps = p.kbps > 300 ? Math.round(p.kbps * 1.15) : 0;
+    const maxBytes = Number(opts.maxBytes) || 0;
+    if (maxBytes > 0) {
+      const fit = Math.max(300, Math.floor((maxBytes * 8 * 0.93) / 1000 / duration) - (p.audioKbps || 0));
+      if (!kbps || kbps > fit) kbps = fit;
+    }
     const args = [
       '-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
       '-i', inPath,
@@ -125,8 +133,8 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
       '-filter_complex', filter,
       '-map', '[vout]', '-map', '0:a?',
       '-t', duration.toFixed(3),
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21',
-      ...(kbps ? ['-maxrate', `${kbps}k`, '-bufsize', `${kbps * 2}k`] : []),
+      '-c:v', 'libx264', '-preset', 'superfast', '-crf', '21',
+      ...(kbps ? ['-maxrate', `${kbps}k`, '-bufsize', `${maxBytes ? kbps : kbps * 2}k`] : []),
       '-c:a', 'copy', '-movflags', '+faststart',
       outPath,
     ];
@@ -156,10 +164,12 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
   }
 }
 
-const [, , inFile, outFile, nickArg, aspectArg] = process.argv;
+const [, , inFile, outFile, nickArg, aspectArg, maxArg] = process.argv;
 if (inFile && outFile) {
   const started = Date.now();
-  const out = await watermarkVideo(fs.readFileSync(inFile), nickArg || 'neyrotok', aspectArg === '16:9' ? '16:9' : '9:16');
+  const out = await watermarkVideo(fs.readFileSync(inFile), nickArg || 'neyrotok', aspectArg === '16:9' ? '16:9' : '9:16', () => {}, {
+    maxBytes: Number(maxArg) || 0,
+  });
   fs.writeFileSync(outFile, out);
   console.log(`watermark: ${Math.round(out.length / 1024)} KB in ${((Date.now() - started) / 1000).toFixed(1)} s`);
 }
