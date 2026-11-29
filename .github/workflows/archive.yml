@@ -21,9 +21,10 @@ jobs:
       contents: read
     steps:
       # Discord bot videos (payload "wm": nick and format): the watermarked copy is made here, in seconds;
-      # the bot's own server needed about 4 minutes for it
+      # the bot's own server needed about 4 minutes for it. Every video also needs its ffmpeg (from wm/): heavy
+      # videos are made lighter for the feed, and GitHub's runners have no ffmpeg of their own.
       - name: Get the watermark script
-        if: ${{ github.event.client_payload.wm }}
+        if: ${{ github.event.client_payload.wm || github.event.client_payload.kind == 'videos' }}
         uses: actions/checkout@v4
         with:
           sparse-checkout: wm
@@ -31,13 +32,13 @@ jobs:
       # the packages (canvas, ffmpeg) are kept between runs: about 5 seconds less for each bot video
       - name: Restore the watermark packages
         id: wmcache
-        if: ${{ github.event.client_payload.wm }}
+        if: ${{ github.event.client_payload.wm || github.event.client_payload.kind == 'videos' }}
         uses: actions/cache@v4
         with:
           path: wm/node_modules
           key: wm-${{ runner.os }}-${{ hashFiles('wm/package-lock.json') }}
       - name: Install the watermark script
-        if: ${{ github.event.client_payload.wm && steps.wmcache.outputs.cache-hit != 'true' }}
+        if: ${{ (github.event.client_payload.wm || github.event.client_payload.kind == 'videos') && steps.wmcache.outputs.cache-hit != 'true' }}
         run: npm ci --prefix wm --no-audit --no-fund --silent
       - name: Store the file in the archive
         # the request's details are read from the event file, not passed as env: env values are shown in the log
@@ -77,6 +78,8 @@ jobs:
               sys.exit('bad repo')
           if not (url.startswith('https://') or (auth == 'saranc' and url.startswith('http://'))):
               sys.exit('bad address')
+          # GitHub's runners have no ffmpeg: the static one from wm/ (ffmpeg-static)
+          FFMPEG = 'wm/node_modules/ffmpeg-static/ffmpeg' if os.path.isfile('wm/node_modules/ffmpeg-static/ffmpeg') else 'ffmpeg'
 
           src_headers = {'User-Agent': 'neyrotok-uploader'}
           if auth == 'grok':
@@ -188,7 +191,7 @@ jobs:
                   db, _, _, _, ab = probe(fb)
                   fit = f'fps={fps:.3f},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,format=yuv420p,settb=AVTB'
                   offset = max(0.5, da - FADE)
-                  args = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-i', fa, '-i', fb]
+                  args = [FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', fa, '-i', fb]
                   graph = f'[0:v]{fit}[va];[1:v]{fit}[vb];[va][vb]xfade=transition=fade:duration={FADE}:offset={offset:.3f}[v]'
                   sound = aa or ab
                   if sound:
@@ -216,6 +219,42 @@ jobs:
                       sys.exit('empty join')
                   print(f'joined two parts: {len(data) // 1024} KB, about {da + db - FADE:.1f} s')
 
+          # Heavy videos made lighter for the feed (29 November 2026: 18 MB on average, up to 45 MB, a 4-second one
+          # of 20 MB, about 40 Mbit/s; phones on mobile internet stalled on them). Same size in pixels, a bitrate a
+          # phone plays smoothly: 4.5 Mbit/s for 1080p, 2.8 for 720p, 1.5 below. Kept only when clearly lighter.
+          if kind == 'videos' and not scale and FFMPEG != 'ffmpeg':
+              import subprocess, tempfile
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      src = os.path.join(tmp, 'in.mp4')
+                      dst = os.path.join(tmp, 'light.mp4')
+                      with open(src, 'wb') as f:
+                          f.write(data)
+                      info = subprocess.run([FFMPEG, '-hide_banner', '-i', src], capture_output=True, timeout=60).stderr.decode(errors='replace')
+                      size_m = re.search(r'Video:.*?\b(\d{2,5})x(\d{2,5})\b', info)
+                      dur_m = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', info)
+                      secs = int(dur_m[1]) * 3600 + int(dur_m[2]) * 60 + float(dur_m[3]) if dur_m else 0
+                      short = min(int(size_m[1]), int(size_m[2])) if size_m else 0
+                      target = 4500 if short >= 1000 else 2800 if short >= 700 else 1500
+                      kbps = len(data) * 8 / 1000 / secs if secs > 0.5 else 0
+                      if short and kbps > target * 1.4 + 200:
+                          base = [FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-map', '0:v:0', '-map', '0:a?',
+                                  '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', f'{target}k',
+                                  '-bufsize', f'{target * 2}k', '-pix_fmt', 'yuv420p']
+                          tail = ['-movflags', '+faststart', dst]
+                          started = time.time()
+                          r = subprocess.run(base + ['-c:a', 'copy'] + tail, timeout=420)
+                          if r.returncode != 0:
+                              r = subprocess.run(base + ['-c:a', 'aac', '-b:a', '128k'] + tail, timeout=420)
+                          if r.returncode == 0 and os.path.isfile(dst):
+                              with open(dst, 'rb') as f:
+                                  light = f.read()
+                              if 1000 < len(light) < len(data) * 0.85:
+                                  print(f'made lighter: {len(data) // 1024} KB to {len(light) // 1024} KB ({round(kbps)} to about {target} kbit/s) in {time.time() - started:.1f} s')
+                                  data = light
+              except Exception as e:
+                  print(f'not made lighter: {type(e).__name__}')
+
           if scale and kind == 'videos':
               import subprocess, tempfile
               with tempfile.TemporaryDirectory() as tmp:
@@ -224,7 +263,7 @@ jobs:
                   with open(src, 'wb') as f:
                       f.write(data)
                   vf = f"scale='if(lt(iw,ih),{scale},-2)':'if(lt(iw,ih),-2,{scale})'"
-                  cmd = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-vf', vf,
+                  cmd = [FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-vf', vf,
                          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p',
                          '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', dst]
                   try:
