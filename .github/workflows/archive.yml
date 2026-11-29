@@ -100,7 +100,10 @@ jobs:
           if join and not join.startswith('https://'):
               sys.exit('bad second address')
 
-          LIMIT = 95 * 1024 * 1024
+          # what may be downloaded: a 30-second 1080p video from the provider can be over 100 MB (29 November 2026);
+          # it is made lighter below, and only the stored file must stay under GitHub's 100 MB (STORE_LIMIT)
+          LIMIT = 600 * 1024 * 1024
+          STORE_LIMIT = 95 * 1024 * 1024
           # Downloaded in 8 MB pieces (Range). viva-gen's tunnel cut every answer at exactly 16 MB without an error
           # (28 November 2026): long videos came to the archive cut off and would not play. A server that ignores
           # Range sends the whole file at once, as before; an answer shorter than its Content-Length is continued.
@@ -275,6 +278,9 @@ jobs:
                           data = small
                   except Exception as e:
                       print(f'could not make it smaller: {type(e).__name__}')
+
+          if len(data) > STORE_LIMIT:
+              sys.exit(f'file too big for the archive: {len(data) // 1048576} MB even after making it lighter')
 
           gh = {
               'Authorization': 'Bearer ' + os.environ.get('ARCHIVE_TOKEN', ''),
