@@ -118,44 +118,56 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
       `[o1][ml]overlay=x=${xLeft}:y='if(eq(${C},1),${yMid},if(eq(${C},3),${yTop},${yBottom}))':eval=frame:shortest=1:enable='eq(mod(${C},2),1)',format=yuv420p[vout]`,
     ].join(';');
     // about the source's own bitrate, so the file stays as light as the original; with opts.maxBytes (the
-    // Discord server's file limit) the bitrate is also capped so the whole file fits and comes as a file, not a link
-    let kbps = p.kbps > 300 ? Math.round(p.kbps * 1.15) : 0;
+    // Discord server's file limit) the bitrate is also capped so the whole file fits and comes as a file, not a link.
+    // A video whose length is not in its header (viva-gen's, 29 November 2026) was counted as 8 s: the cap missed and
+    // the copy came out 11 MB. Now a copy over the limit is made again with the bitrate it really needs.
     const maxBytes = Number(opts.maxBytes) || 0;
-    if (maxBytes > 0) {
-      const fit = Math.max(300, Math.floor((maxBytes * 8 * 0.93) / 1000 / duration) - (p.audioKbps || 0));
-      if (!kbps || kbps > fit) kbps = fit;
+    const fitFor = (secs) => Math.max(300, Math.floor((maxBytes * 8 * 0.93) / 1000 / secs) - (p.audioKbps || 0));
+    let kbps = p.kbps > 300 ? Math.round(p.kbps * 1.15) : 0;
+    if (maxBytes > 0 && p.duration > 0.5 && (!kbps || kbps > fitFor(duration))) kbps = fitFor(duration);
+    const encode = (rate) => {
+      const args = [
+        '-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
+        '-i', inPath,
+        '-loop', '1', '-framerate', String(MARK_FPS), '-i', path.join(dir, 'r_%04d.png'),
+        '-loop', '1', '-framerate', String(MARK_FPS), '-i', path.join(dir, 'l_%04d.png'),
+        '-filter_complex', filter,
+        '-map', '[vout]', '-map', '0:a?',
+        // the length comes from the video itself (the overlays end with it); a guessed length cut videos short
+        ...(p.duration > 0.5 ? ['-t', duration.toFixed(3)] : []),
+        '-c:v', 'libx264', '-preset', 'superfast', '-crf', '21',
+        ...(rate ? ['-maxrate', `${rate}k`, '-bufsize', `${maxBytes ? rate : rate * 2}k`] : []),
+        '-c:a', 'copy', '-movflags', '+faststart',
+        outPath,
+      ];
+      return new Promise((resolve, reject) => {
+        const ff = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let errText = '';
+        const timer = setTimeout(() => ff.kill('SIGKILL'), 8 * 60 * 1000);
+        ff.stdout.on('data', (d) => {
+          const m = /out_time_(?:us|ms)=(\d+)/.exec(String(d));
+          if (m) onProgress(Math.max(0, Math.min(1, Number(m[1]) / 1e6 / duration)));
+        });
+        ff.stderr.on('data', (d) => {
+          errText = (errText + String(d)).slice(-800);
+        });
+        ff.on('error', reject);
+        ff.on('close', (code) => {
+          clearTimeout(timer);
+          if (code === 0) resolve();
+          else reject(new Error(`ffmpeg ${code}: ${errText.trim().slice(-300)}`));
+        });
+      });
+    };
+    await encode(kbps);
+    for (let tries = 0; maxBytes > 0 && tries < 2 && fs.statSync(outPath).size > maxBytes; tries++) {
+      // the real length, from the copy itself
+      const made = await probe(outPath);
+      const secs = made.duration > 0.5 ? made.duration : duration;
+      const size = fs.statSync(outPath).size;
+      const next = Math.max(300, Math.floor(Math.min(fitFor(secs), (made.kbps || kbps || fitFor(secs)) * (maxBytes * 0.9) / size)));
+      await encode(next);
     }
-    const args = [
-      '-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
-      '-i', inPath,
-      '-loop', '1', '-framerate', String(MARK_FPS), '-i', path.join(dir, 'r_%04d.png'),
-      '-loop', '1', '-framerate', String(MARK_FPS), '-i', path.join(dir, 'l_%04d.png'),
-      '-filter_complex', filter,
-      '-map', '[vout]', '-map', '0:a?',
-      '-t', duration.toFixed(3),
-      '-c:v', 'libx264', '-preset', 'superfast', '-crf', '21',
-      ...(kbps ? ['-maxrate', `${kbps}k`, '-bufsize', `${maxBytes ? kbps : kbps * 2}k`] : []),
-      '-c:a', 'copy', '-movflags', '+faststart',
-      outPath,
-    ];
-    await new Promise((resolve, reject) => {
-      const ff = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      let errText = '';
-      const timer = setTimeout(() => ff.kill('SIGKILL'), 8 * 60 * 1000);
-      ff.stdout.on('data', (d) => {
-        const m = /out_time_(?:us|ms)=(\d+)/.exec(String(d));
-        if (m) onProgress(Math.max(0, Math.min(1, Number(m[1]) / 1e6 / duration)));
-      });
-      ff.stderr.on('data', (d) => {
-        errText = (errText + String(d)).slice(-800);
-      });
-      ff.on('error', reject);
-      ff.on('close', (code) => {
-        clearTimeout(timer);
-        if (code === 0) resolve();
-        else reject(new Error(`ffmpeg ${code}: ${errText.trim().slice(-300)}`));
-      });
-    });
     const out = fs.readFileSync(outPath);
     if (out.length < 1000) throw new Error('empty result');
     return out;
