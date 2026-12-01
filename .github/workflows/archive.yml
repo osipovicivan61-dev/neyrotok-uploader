@@ -224,7 +224,9 @@ jobs:
 
           # Heavy videos made lighter for the feed (29 November 2026: 18 MB on average, up to 45 MB, a 4-second one
           # of 20 MB, about 40 Mbit/s; phones on mobile internet stalled on them). Same size in pixels, a bitrate a
-          # phone plays smoothly: 4.5 Mbit/s for 1080p, 2.8 for 720p, 1.5 below. Kept only when clearly lighter.
+          # phone plays smoothly. 1 December 2026: CRF 23 with 4.5/2.8/1.5 Mbit/s blurred fine detail (windows, hair), the
+          # owner saw it; now CRF 18 (nearly the source on a frame by frame look, SSIM 0.987) with 10, 6.5 and 3.5 Mbit/s
+          # at most: still 3 to 4 times lighter than the provider's files. Kept only when clearly lighter.
           if kind == 'videos' and not scale and FFMPEG != 'ffmpeg':
               import subprocess, tempfile
               try:
@@ -238,11 +240,11 @@ jobs:
                       dur_m = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', info)
                       secs = int(dur_m[1]) * 3600 + int(dur_m[2]) * 60 + float(dur_m[3]) if dur_m else 0
                       short = min(int(size_m[1]), int(size_m[2])) if size_m else 0
-                      target = 4500 if short >= 1000 else 2800 if short >= 700 else 1500
+                      target = 10000 if short >= 1000 else 6500 if short >= 700 else 3500
                       kbps = len(data) * 8 / 1000 / secs if secs > 0.5 else 0
-                      if short and kbps > target * 1.4 + 200:
+                      if short and kbps > target * 1.3:
                           base = [FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-map', '0:v:0', '-map', '0:a?',
-                                  '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', f'{target}k',
+                                  '-c:v', 'libx264', '-preset', 'faster', '-crf', '18', '-maxrate', f'{target}k',
                                   '-bufsize', f'{target * 2}k', '-pix_fmt', 'yuv420p']
                           tail = ['-movflags', '+faststart', dst]
                           started = time.time()
