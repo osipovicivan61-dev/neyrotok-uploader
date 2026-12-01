@@ -38,12 +38,17 @@ jobs:
           script: |
             adb install -r NeyroTok.apk
             adb shell pm list packages | grep neyrotok
+            adb shell 'echo "_ --disable-fre --no-default-browser-check --no-first-run" > /data/local/tmp/chrome-command-line'
+            adb shell am set-debug-app --persistent com.android.chrome
             adb shell monkey -p site.neyrotok.app -c android.intent.category.LAUNCHER 1
-            sleep 25
+            sleep 40
             adb exec-out screencap -p > shot1.png
+            adb shell dumpsys activity activities | grep -E "topResumedActivity" | head -2
+            adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
+            adb shell cat /sdcard/ui.xml | grep -o 'text="[^"]\{2,60\}"' | sort -u | head -40 || true
+            adb shell cat /sdcard/ui.xml | grep -o 'resource-id="[^"]*url_bar[^"]*"' | head -2 || true
             sleep 20
             adb exec-out screencap -p > shot2.png
-            adb shell dumpsys activity activities | grep -E "mResumedActivity|topResumedActivity" | head -3
 
       - uses: actions/upload-artifact@v4
         if: always()
