@@ -1,0 +1,142 @@
+# NeyroTok for Android (neyrotok.site/app): builds the APK from android/ and publishes it as the latest release,
+# downloaded by https://github.com/osipovicivan61-dev/neyrotok-uploader/releases/latest/download/NeyroTok.apk.
+# The signing key must stay the same forever (Android installs an update only with the same key): it is made on the
+# first run and kept in the private archive (app/release.jks and its password in app/keystore.json), never here.
+# The key's fingerprint goes to the archive as app/assetlinks.json; the site serves it at /.well-known/assetlinks.json,
+# so the app opens the site full screen without the browser bar.
+name: Android app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Signing key from the private archive
+        env:
+          ARCHIVE_TOKEN: ${{ secrets.ARCHIVE_TOKEN }}
+        shell: python3 {0}
+        run: |
+          import base64, json, os, secrets, subprocess, urllib.request, urllib.error
+
+          REPO = 'osipovicivan61-dev/neyrotok-archive'
+          token = os.environ['ARCHIVE_TOKEN']
+          H = {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'neyrotok-android'}
+
+          def get(path):
+              req = urllib.request.Request(f'https://api.github.com/repos/{REPO}/contents/{path}?ref=main', headers=H)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
+
+          def put(path, data, message):
+              old = get(path)
+              body = {'message': message, 'content': base64.b64encode(data).decode(), 'branch': 'main'}
+              if old:
+                  body['sha'] = old['sha']
+              req = urllib.request.Request(f'https://api.github.com/repos/{REPO}/contents/{path}', data=json.dumps(body).encode(),
+                                           headers={**H, 'Content-Type': 'application/json'}, method='PUT')
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  r.read()
+
+          ks_path = os.path.join(os.environ['RUNNER_TEMP'], 'release.jks')
+          ks = get('app/release.jks')
+          meta = get('app/keystore.json')
+          if ks and meta:
+              with open(ks_path, 'wb') as f:
+                  f.write(base64.b64decode(ks['content']))
+              password = json.loads(base64.b64decode(meta['content']))['password']
+              print('signing key: the kept one')
+          else:
+              if ks or meta:
+                  raise SystemExit('the archive has only half of the signing key: not making a new one')
+              password = secrets.token_urlsafe(24)
+              subprocess.run(['keytool', '-genkeypair', '-v', '-keystore', ks_path, '-alias', 'neyrotok', '-keyalg', 'RSA',
+                              '-keysize', '2048', '-validity', '36500', '-storepass', password, '-keypass', password,
+                              '-dname', 'CN=NeyroTok, O=NeyroTok, C=BY'], check=True, capture_output=True)
+              with open(ks_path, 'rb') as f:
+                  put('app/release.jks', f.read(), 'Android signing key')
+              put('app/keystore.json', json.dumps({'password': password}).encode(), 'Android signing key password')
+              print('signing key: made and kept in the archive')
+          print(f'::add-mask::{password}')
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(f'KEYSTORE_PATH={ks_path}\nKEYSTORE_PASSWORD={password}\n')
+
+      - name: Build
+        working-directory: android
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Fingerprint for the site (assetlinks.json)
+        env:
+          ARCHIVE_TOKEN: ${{ secrets.ARCHIVE_TOKEN }}
+        shell: python3 {0}
+        run: |
+          import base64, json, os, re, subprocess, urllib.request, urllib.error
+
+          out = subprocess.run(['keytool', '-list', '-v', '-keystore', os.environ['KEYSTORE_PATH'], '-alias', 'neyrotok',
+                                '-storepass', os.environ['KEYSTORE_PASSWORD']], check=True, capture_output=True, text=True).stdout
+          fp = re.search(r'SHA256:\s*([0-9A-F:]{95})', out).group(1)
+          links = [{'relation': ['delegate_permission/common.handle_all_urls'],
+                    'target': {'namespace': 'android_app', 'package_name': 'site.neyrotok.app', 'sha256_cert_fingerprints': [fp]}}]
+          data = json.dumps(links, indent=2).encode()
+          REPO = 'osipovicivan61-dev/neyrotok-archive'
+          H = {'Authorization': f"Bearer {os.environ['ARCHIVE_TOKEN']}", 'Accept': 'application/vnd.github+json', 'User-Agent': 'neyrotok-android'}
+          sha = None
+          try:
+              with urllib.request.urlopen(urllib.request.Request(f'https://api.github.com/repos/{REPO}/contents/app/assetlinks.json?ref=main', headers=H), timeout=60) as r:
+                  old = json.load(r)
+                  sha = old['sha']
+                  if base64.b64decode(old['content']) == data:
+                      print('assetlinks.json: unchanged')
+                      raise SystemExit(0)
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+          body = {'message': 'Android app: assetlinks.json', 'content': base64.b64encode(data).decode(), 'branch': 'main', **({'sha': sha} if sha else {})}
+          req = urllib.request.Request(f'https://api.github.com/repos/{REPO}/contents/app/assetlinks.json', data=json.dumps(body).encode(),
+                                       headers={**H, 'Content-Type': 'application/json'}, method='PUT')
+          with urllib.request.urlopen(req, timeout=60) as r:
+              r.read()
+          print('assetlinks.json: written')
+
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk NeyroTok.apk
+          ls -l NeyroTok.apk
+          gh release create "app-${{ github.run_number }}" NeyroTok.apk \
+            --title "NeyroTok для Android, версия 1.${{ github.run_number }}" \
+            --notes "Приложение NeyroTok для Android. Скачать: neyrotok.site/app" \
+            --latest
