@@ -23,6 +23,12 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
+      - name: Check the site's assetlinks.json
+        run: |
+          curl -s -i https://neyrotok.site/.well-known/assetlinks.json | head -30
+          echo
+          curl -s "https://digitalassetlinks.googleapis.com/v1/statements:list?source.web.site=https://neyrotok.site&relation=delegate_permission/common.handle_all_urls" | head -40
+
       - name: Get the APK
         env:
           GH_TOKEN: ${{ github.token }}
