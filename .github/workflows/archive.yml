@@ -312,12 +312,14 @@ jobs:
               # files up to 100 MB. Only the tree of the last commit is fetched, no file contents.
               import subprocess, tempfile
               token = os.environ.get('ARCHIVE_TOKEN', '')
-              env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraheader',
+              # GIT_NO_LAZY_FETCH: the clone has no file contents, and git must never go and fetch them one by one
+              # (2 December 2026: write-tree checked every file of the archive and fetched them, 10 minutes, timeout)
+              env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraheader',
                          GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + base64.b64encode(f'x-access-token:{token}'.encode()).decode(),
                          GIT_AUTHOR_NAME='neyrotok-uploader', GIT_AUTHOR_EMAIL='uploader@neyrotok.site',
                          GIT_COMMITTER_NAME='neyrotok-uploader', GIT_COMMITTER_EMAIL='uploader@neyrotok.site')
               def git(*args, cwd=None):
-                  r = subprocess.run(['git', *args], cwd=cwd, env=env, capture_output=True, timeout=600)
+                  r = subprocess.run(['git', *args], cwd=cwd, env=env, capture_output=True, timeout=240)
                   return r.returncode, r.stdout.decode(errors='replace').strip()
               with tempfile.TemporaryDirectory() as tmp:
                   blob = os.path.join(tmp, 'blob')
@@ -333,7 +335,8 @@ jobs:
                   for attempt in range(1, 6):
                       git('read-tree', 'FETCH_HEAD' if attempt > 1 else 'HEAD', cwd=repo_dir)
                       git('update-index', '--add', '--cacheinfo', f'100644,{sha},{path}', cwd=repo_dir)
-                      _, tree = git('write-tree', cwd=repo_dir)
+                      # --missing-ok: the other files' contents are not here (blob:none), only their names
+                      _, tree = git('write-tree', '--missing-ok', cwd=repo_dir)
                       parent = 'FETCH_HEAD' if attempt > 1 else 'HEAD'
                       _, commit = git('commit-tree', tree, '-p', parent, '-m', message, cwd=repo_dir)
                       code, _ = git('push', '-q', 'origin', f'{commit}:refs/heads/{branch}', cwd=repo_dir)
