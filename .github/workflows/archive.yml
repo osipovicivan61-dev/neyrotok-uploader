@@ -24,7 +24,7 @@ jobs:
       # the bot's own server needed about 4 minutes for it. Every video also needs its ffmpeg (from wm/): heavy
       # videos are made lighter for the feed, and GitHub's runners have no ffmpeg of their own.
       - name: Get the watermark script
-        if: ${{ github.event.client_payload.wm || github.event.client_payload.kind == 'videos' }}
+        if: ${{ github.event.client_payload.wm || github.event.client_payload.kind == 'videos' || github.event.client_payload.kind == 'refs' }}
         uses: actions/checkout@v4
         with:
           sparse-checkout: wm
@@ -32,13 +32,13 @@ jobs:
       # the packages (canvas, ffmpeg) are kept between runs: about 5 seconds less for each bot video
       - name: Restore the watermark packages
         id: wmcache
-        if: ${{ github.event.client_payload.wm || github.event.client_payload.kind == 'videos' }}
+        if: ${{ github.event.client_payload.wm || github.event.client_payload.kind == 'videos' || github.event.client_payload.kind == 'refs' }}
         uses: actions/cache@v4
         with:
           path: wm/node_modules
           key: wm-${{ runner.os }}-${{ hashFiles('wm/package-lock.json') }}
       - name: Install the watermark script
-        if: ${{ (github.event.client_payload.wm || github.event.client_payload.kind == 'videos') && steps.wmcache.outputs.cache-hit != 'true' }}
+        if: ${{ (github.event.client_payload.wm || github.event.client_payload.kind == 'videos' || github.event.client_payload.kind == 'refs') && steps.wmcache.outputs.cache-hit != 'true' }}
         run: npm ci --prefix wm --no-audit --no-fund --silent
       - name: Store the file in the archive
         # the request's details are read from the event file, not passed as env: env values are shown in the log
@@ -72,7 +72,7 @@ jobs:
               scale = 0
           if not re.fullmatch(r'[A-Za-z0-9_.\-]{5,200}\.(mp4|png|jpe?g|webp)', name):
               sys.exit('bad name')
-          if kind not in ('videos', 'photos'):
+          if kind not in ('videos', 'photos', 'refs'):
               sys.exit('bad kind')
           if not re.fullmatch(r'[\w.\-]+/[\w.\-]+', repo):
               sys.exit('bad repo')
@@ -164,6 +164,48 @@ jobs:
           # an mp4 without its index ("moov") does not play anywhere: not stored, the server tries again itself
           if kind == 'videos' and name.endswith('.mp4') and b'moov' not in data:
               sys.exit('the video is cut off (no moov), not stored')
+
+          # A video reference for viva-gen's Seedance (5 December 2026): made into what the model takes, at its
+          # full length: H.264 MP4, 24 to 60 frames a second, between 409 600 and 927 408 pixels a frame (as
+          # SarancAI's Seedance asks). Sent as it came, such videos failed («Generation Failed») or were left out;
+          # the NeyroTok server has no memory for it, here it takes seconds. Stored as refs/<name>, nothing else.
+          if kind == 'refs':
+              import math, subprocess, tempfile
+              with tempfile.TemporaryDirectory() as tmp:
+                  src = os.path.join(tmp, 'in')
+                  dst = os.path.join(tmp, 'out.mp4')
+                  with open(src, 'wb') as f:
+                      f.write(data)
+                  info = subprocess.run([FFMPEG, '-hide_banner', '-i', src], capture_output=True, text=True, timeout=60).stderr
+                  m = re.search(r'Video:.*?\b(\d{2,5})x(\d{2,5})\b', info)
+                  w, h = (int(m.group(1)), int(m.group(2))) if m else (720, 1280)
+                  if re.search(r'rotate\s*:\s*-?(90|270)|rotation of -?(90|270)', info):
+                      w, h = h, w
+                  fps_m = re.search(r'(\d+(?:\.\d+)?) fps', info)
+                  fps = float(fps_m.group(1)) if fps_m else 30.0
+                  px = w * h
+                  k = 1.0
+                  if px > 927408:
+                      k = math.sqrt(927408 / px)
+                  elif px < 409600:
+                      k = math.sqrt(409600 / px)
+                  tw = max(2, int(w * k) // 2 * 2)
+                  th = max(2, int(h * k) // 2 * 2)
+                  while tw * th > 927408:
+                      tw -= 2
+                  while tw * th < 409600:
+                      tw += 2
+                  vf = f'scale={tw}:{th}' + ('' if 24 <= fps <= 60 else ',fps=30')
+                  has_audio = 'Audio:' in info
+                  cmd = [FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', src, '-vf', vf,
+                         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                         *(['-c:a', 'aac', '-b:a', '128k'] if has_audio else ['-an']), '-movflags', '+faststart', dst]
+                  subprocess.run(cmd, check=True, timeout=600)
+                  with open(dst, 'rb') as f:
+                      data = f.read()
+                  print(f'reference prepared: {w}x{h} at {fps:g} fps to {tw}x{th}, {len(data) // 1024} KB')
+              join = ''
+              scale = 0
 
           if join and kind == 'videos':
               # the second part starts from the first one's last frame; a 0.35 s crossfade of picture and sound hides
@@ -391,6 +433,9 @@ jobs:
 
           if not put(f'{kind}/{name}', data, f'archive {kind[:-1]} {name}'):
               sys.exit('could not store the file')
+          if kind == 'refs':
+              print('stored')
+              sys.exit(0)
           try:
               meta = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
               if not isinstance(meta, dict):
