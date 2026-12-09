@@ -1,6 +1,6 @@
 // The NeyroTok watermark for Discord bot videos, put on in the archive run (4 CPUs here, the bot's server has 0.15).
 // A copy of neyrotok/discord-bot/watermark.js (ffmpeg from ffmpeg-static); keep the two the same.
-// Usage: node mark.mjs <in.mp4> <out.mp4> <nick> <9:16|16:9>
+// Usage: node mark.mjs <in.mp4> <out.mp4> <nick> <9:16|16:9> [maxBytes] [classic|you]
 // The NeyroTok watermark on bot videos: "NeyroTok" and "@nick" with the same motion as on the site
 // (src/utils/watermarkAnim.ts, generated here as watermarkAnim.js): the mark grows in with a smear, the nick slides
 // out, then it whooshes away and comes back at the next place: top right, middle left, bottom right, top left,
@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
-import { WM_CYCLE, WM_STOPS, MARK_ROOM, drawMarkAt, markLines, markState, measureMark } from './watermarkAnim.js';
+import { WM_STOPS, cycleOf, drawMarkStyled, layoutFor, markFrameKey, markLines, measureMark, roomFor } from './watermarkAnim.js';
 
 const FONT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fonts');
 const FONTS = [
@@ -52,23 +52,23 @@ const probe = (file) =>
   });
 
 /** One cycle of the moving mark as PNG files (30 a second), drawn by the site's code; equal frames drawn once */
-const writeMarkFrames = (lay, right, dir, prefix) => {
-  const w = Math.ceil(lay.width * (1 + MARK_ROOM.left + MARK_ROOM.right));
-  const h = Math.ceil(lay.height * (1 + MARK_ROOM.y * 2));
+const writeMarkFrames = (lay, right, dir, prefix, style = 'classic') => {
+  const ROOM = roomFor(style);
+  const w = Math.ceil(lay.width * (1 + ROOM.left + ROOM.right));
+  const h = Math.ceil(lay.height * (1 + ROOM.y * 2));
   const canvas = createCanvas(w, h);
   const ctx = canvas.getContext('2d');
-  const ox = lay.width * MARK_ROOM.left;
-  const oy = lay.height * MARK_ROOM.y;
+  const ox = lay.width * ROOM.left;
+  const oy = lay.height * ROOM.y;
   const cache = new Map();
-  const count = Math.round(WM_CYCLE * MARK_FPS);
+  const count = Math.round(cycleOf(style) * MARK_FPS);
   for (let i = 0; i < count; i++) {
     const tc = i / MARK_FPS;
-    const st = markState(tc, lay.lines.length);
-    const key = st ? JSON.stringify(st, (_k, v) => (typeof v === 'number' ? Math.round(v * 1000) : v)) : 'none';
+    const key = markFrameKey(lay, tc, style);
     let png = cache.get(key);
     if (!png) {
       ctx.clearRect(0, 0, w, h);
-      drawMarkAt(ctx, lay, ox, oy, right, tc, null);
+      drawMarkStyled(ctx, lay, ox, oy, right, tc, null, style);
       png = canvas.toBuffer('image/png');
       cache.set(key, png);
     }
@@ -98,19 +98,23 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
     const k = Math.max(0.5, W / geo.refWidth);
     const nick = String(user || 'neyrotok').replace(/^@+/, '').replace(/[^a-zA-Z0-9_.\-]/g, '').slice(0, 40) || 'neyrotok';
     const lines = markLines(nick, landscape ? 'contained' : 'fullscreen', '', k);
-    const lay = measureMark(createCanvas(8, 8).getContext('2d'), lines, k);
-    writeMarkFrames(lay, true, dir, 'r');
-    writeMarkFrames(lay, false, dir, 'l');
+    // NeyroTok You (opts.style "you"): the glass cookie logo and glass letters, 7.5 s per place
+    const style = opts.style === 'you' ? 'you' : 'classic';
+    const ROOM = roomFor(style);
+    const lay = layoutFor(measureMark(createCanvas(8, 8).getContext('2d'), lines, k), style);
+    writeMarkFrames(lay, true, dir, 'r', style);
+    writeMarkFrames(lay, false, dir, 'l', style);
 
     // the places, as in the feed: 0 top right, 1 middle left, 2 bottom right, 3 top left, 4 middle right, 5 bottom left
     const px = (v) => Math.round(v * k);
     const inset = 3 * k;
-    const xRight = (side) => Math.round(W - px(side) - inset - lay.width - lay.width * MARK_ROOM.left);
-    const xLeft = Math.round(px(geo.sideLeft) + inset - lay.width * MARK_ROOM.left);
-    const yTop = Math.round(px(geo.top) - lay.height * MARK_ROOM.y);
-    const yBottom = Math.round(H - px(geo.bottom) - geo.boxH * k - lay.height * MARK_ROOM.y);
-    const yMid = Math.round(H / 2 - lay.height / 2 - lay.height * MARK_ROOM.y);
-    const C = `mod(floor(t/${WM_CYCLE}),${WM_STOPS})`;
+    const xRight = (side) => Math.round(W - px(side) - inset - lay.width - lay.width * ROOM.left);
+    const xLeft = Math.round(px(geo.sideLeft) + inset - lay.width * ROOM.left);
+    const yTop = Math.round(px(geo.top) - lay.height * ROOM.y);
+    const boxH = style === 'you' ? lay.height : geo.boxH * k;
+    const yBottom = Math.round(H - px(geo.bottom) - boxH - lay.height * ROOM.y);
+    const yMid = Math.round(H / 2 - lay.height / 2 - lay.height * ROOM.y);
+    const C = `mod(floor(t/${cycleOf(style)}),${WM_STOPS})`;
     const filter = [
       '[1:v]format=rgba[mr]',
       '[2:v]format=rgba[ml]',
@@ -176,11 +180,12 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
   }
 }
 
-const [, , inFile, outFile, nickArg, aspectArg, maxArg] = process.argv;
+const [, , inFile, outFile, nickArg, aspectArg, maxArg, styleArg] = process.argv;
 if (inFile && outFile) {
   const started = Date.now();
   const out = await watermarkVideo(fs.readFileSync(inFile), nickArg || 'neyrotok', aspectArg === '16:9' ? '16:9' : '9:16', () => {}, {
     maxBytes: Number(maxArg) || 0,
+    style: styleArg === 'you' ? 'you' : 'classic',
   });
   fs.writeFileSync(outFile, out);
   console.log(`watermark: ${Math.round(out.length / 1024)} KB in ${((Date.now() - started) / 1000).toFixed(1)} s`);

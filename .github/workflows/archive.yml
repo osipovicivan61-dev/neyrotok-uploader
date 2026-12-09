@@ -422,7 +422,9 @@ jobs:
                           f.write(data)
                       # the Discord server's file limit: the copy fits in a message and comes as a file, not a link
                       max_bytes = str(max(0, int(wm.get('max') or 0)))
-                      subprocess.run(['node', 'wm/mark.mjs', src, dst, nick, aspect, max_bytes], check=True, timeout=300)
+                      # NeyroTok You: the glass mark once the site has released it
+                      style = 'you' if str(wm.get('style') or '') == 'you' else 'classic'
+                      subprocess.run(['node', 'wm/mark.mjs', src, dst, nick, aspect, max_bytes, style], check=True, timeout=300)
                       with open(dst, 'rb') as f:
                           marked = f.read()
                   if len(marked) > 1000:
