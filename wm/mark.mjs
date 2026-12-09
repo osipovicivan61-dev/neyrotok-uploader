@@ -13,6 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
 import { WM_STOPS, cycleOf, drawMarkStyled, layoutFor, markFrameKey, markLines, measureMark, roomFor } from './watermarkAnim.js';
+import { GLASS_FPS, glassFileFrame, glassFilter, glassFrameCount, glassPlan } from './glassFile.js';
 
 const FONT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fonts');
 const FONTS = [
@@ -102,8 +103,41 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
     const style = opts.style === 'you' ? 'you' : 'classic';
     const ROOM = roomFor(style);
     const lay = layoutFor(measureMark(createCanvas(8, 8).getContext('2d'), lines, k), style);
-    writeMarkFrames(lay, true, dir, 'r', style);
-    writeMarkFrames(lay, false, dir, 'l', style);
+    let markInputs;
+    let glassFilterText = '';
+    if (style === 'you') {
+      // the liquid glass, as in the feed (src/utils/glassFile.ts, generated here as glassFile.js)
+      const mkc = (w, h) => createCanvas(w, h);
+      const plan = glassPlan(mkc, nick, W, H);
+      const glay = plan.lay;
+      const outC = createCanvas(glay.boxW, glay.boxH);
+      const octx = outC.getContext('2d');
+      const png = (d) => {
+        const img = octx.createImageData(glay.boxW, glay.boxH);
+        img.data.set(d);
+        octx.clearRect(0, 0, glay.boxW, glay.boxH);
+        octx.putImageData(img, 0, 0);
+        return outC.toBuffer('image/png');
+      };
+      const parts = ['m', 'k', 'a', 'o'];
+      let emptyPngs = null;
+      const n = glassFrameCount();
+      for (let i = 0; i < n; i++) {
+        const fr = glassFileFrame(mkc, glay, i / GLASS_FPS);
+        const files = fr.empty && emptyPngs ? emptyPngs : [png(fr.maps), png(fr.k2), png(fr.a3), png(fr.over)];
+        if (fr.empty && !emptyPngs) emptyPngs = files;
+        for (let j = 0; j < 4; j++) fs.writeFileSync(path.join(dir, `g${parts[j]}_${String(i).padStart(4, '0')}.png`), files[j]);
+      }
+      markInputs = parts.flatMap((part) => ['-loop', '1', '-framerate', String(GLASS_FPS), '-i', path.join(dir, `g${part}_%04d.png`)]);
+      glassFilterText = glassFilter({ boxW: glay.boxW, boxH: glay.boxH, xExpr: plan.xExpr, yExpr: plan.yExpr, inputs: { maps: 1, k2: 2, a3: 3, over: 4 } });
+    } else {
+      writeMarkFrames(lay, true, dir, 'r', style);
+      writeMarkFrames(lay, false, dir, 'l', style);
+      markInputs = [
+        '-loop', '1', '-framerate', String(MARK_FPS), '-i', path.join(dir, 'r_%04d.png'),
+        '-loop', '1', '-framerate', String(MARK_FPS), '-i', path.join(dir, 'l_%04d.png'),
+      ];
+    }
 
     // the places, as in the feed: 0 top right, 1 middle left, 2 bottom right, 3 top left, 4 middle right, 5 bottom left
     const px = (v) => Math.round(v * k);
@@ -111,11 +145,11 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
     const xRight = (side) => Math.round(W - px(side) - inset - lay.width - lay.width * ROOM.left);
     const xLeft = Math.round(px(geo.sideLeft) + inset - lay.width * ROOM.left);
     const yTop = Math.round(px(geo.top) - lay.height * ROOM.y);
-    const boxH = style === 'you' ? lay.height : geo.boxH * k;
+    const boxH = geo.boxH * k;
     const yBottom = Math.round(H - px(geo.bottom) - boxH - lay.height * ROOM.y);
     const yMid = Math.round(H / 2 - lay.height / 2 - lay.height * ROOM.y);
     const C = `mod(floor(t/${cycleOf(style)}),${WM_STOPS})`;
-    const filter = [
+    const filter = glassFilterText || [
       '[1:v]format=rgba[mr]',
       '[2:v]format=rgba[ml]',
       `[0:v][mr]overlay=x='if(eq(${C},2),${xRight(geo.sideRightBottom)},${xRight(geo.sideRightTop)})':y='if(eq(${C},0),${yTop},if(eq(${C},2),${yBottom},${yMid}))':eval=frame:shortest=1:enable='eq(mod(${C},2),0)'[o1]`,
@@ -133,8 +167,7 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
       const args = [
         '-y', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
         '-i', inPath,
-        '-loop', '1', '-framerate', String(MARK_FPS), '-i', path.join(dir, 'r_%04d.png'),
-        '-loop', '1', '-framerate', String(MARK_FPS), '-i', path.join(dir, 'l_%04d.png'),
+        ...markInputs,
         '-filter_complex', filter,
         '-map', '[vout]', '-map', '0:a?',
         // the length comes from the video itself (the overlays end with it); a guessed length cut videos short
