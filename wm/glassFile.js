@@ -212,7 +212,7 @@ var drawFrost = (c, lay, tc, makeCanvas) => {
       if (a <= 2e-3 && fa < 0.38) continue;
       const rim = smooth(0.4, 0.48, fa) * (1 - smooth(0.48, 0.62, fa));
       const logo = fg[i] / Math.max(fa, 1e-4);
-      const bodyA = a * lerp(0.74, 0.5, v);
+      const bodyA = a * Math.min(0.85, lerp(0.3, 0.16, v) + 0.45 * st.liquid);
       const r = lerp(255, lerp(205, 70, v), logo);
       const g = lerp(255, lerp(255, 225, v), logo);
       const b = lerp(255, lerp(225, 140, v), logo);
@@ -269,10 +269,13 @@ var glassFilter = (o) => {
   const r = Math.max(1, Math.round(o.blur));
   return [
     "[1:v]format=rgba,split=2[mk][mk2]",
-    // where the glass is: its alpha made solid (the body is see-through, the blur under it is not)
-    "[mk2]alphaextract,lut=y='min(255,val*4)'[ma]",
+    // where the glass is: its alpha made solid, only where it is light (the glass, not its dark shadow)
+    "[mk2]extractplanes=g+a[mg][ma0]",
+    "[ma0]lut=y='min(255,val*5)'[ma1]",
+    "[mg][ma1]blend=all_mode=multiply[ma]",
     "[0:v]split=2[base][src]",
-    `[src]crop=w=${o.boxW}:h=${o.boxH}:x='${X}':y='${Y}',boxblur=${r}:2,format=rgba[bl]`,
+    // the picture under the glass, softened and a little brighter and more colourful: the glass takes its colours
+    `[src]crop=w=${o.boxW}:h=${o.boxH}:x='${X}':y='${Y}',boxblur=${r}:2,eq=saturation=1.5:brightness=0.05,format=rgba[bl]`,
     "[bl][ma]alphamerge=shortest=1[frost]",
     "[frost][mk]overlay=format=auto:shortest=1[mark]",
     `[base][mark]overlay=x='${X}':y='${Y}':eval=frame:shortest=1,format=yuv420p[vout]`
@@ -296,7 +299,7 @@ var glassPlan = (makeCanvas, nickname, videoWidth, videoHeight) => {
   return {
     lay,
     /** how much the picture under the glass is blurred, in video pixels */
-    blur: Math.max(2, lay.u * 0.14),
+    blur: Math.max(3, lay.u * 0.3),
     xExpr: `if(eq(mod(C,2),0),if(eq(C,2),${right(geo.sideRightBottom)},${right(geo.sideRightTop)}),${left})`,
     yExpr: `if(eq(C,0)+eq(C,3),${top},if(eq(C,1)+eq(C,4),${mid},${bottom}))`
   };
