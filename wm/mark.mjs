@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
 import { WM_STOPS, cycleOf, drawMarkStyled, layoutFor, markFrameKey, markLines, measureMark, roomFor } from './watermarkAnim.js';
-import { GLASS_FPS, glassFileFrame, glassFilter, glassFrameCount, glassPlan } from './glassFile.js';
+import { GLASS_FPS, drawFrost, glassFilter, glassFrameCount, glassPlan } from './glassFile.js';
 
 const FONT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fonts');
 const FONTS = [
@@ -106,30 +106,21 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
     let markInputs;
     let glassFilterText = '';
     if (style === 'you') {
-      // the liquid glass, as in the feed (src/utils/glassFile.ts, generated here as glassFile.js)
-      const mkc = (w, h) => createCanvas(w, h);
-      const plan = glassPlan(mkc, nick, W, H);
+      // the frosted glass, as in the feed (src/utils/glassFile.ts, generated here as glassFile.js)
+      const plan = glassPlan((w, h) => createCanvas(w, h), nick, W, H);
       const glay = plan.lay;
-      const outC = createCanvas(glay.boxW, glay.boxH);
-      const octx = outC.getContext('2d');
-      const png = (d) => {
-        const img = octx.createImageData(glay.boxW, glay.boxH);
-        img.data.set(d);
-        octx.clearRect(0, 0, glay.boxW, glay.boxH);
-        octx.putImageData(img, 0, 0);
-        return outC.toBuffer('image/png');
-      };
-      const parts = ['m', 'k', 'a', 'o'];
-      let emptyPngs = null;
+      const frameC = createCanvas(glay.boxW, glay.boxH);
+      const fctx = frameC.getContext('2d');
+      let emptyPng = null;
       const n = glassFrameCount();
       for (let i = 0; i < n; i++) {
-        const fr = glassFileFrame(mkc, glay, i / GLASS_FPS);
-        const files = fr.empty && emptyPngs ? emptyPngs : [png(fr.maps), png(fr.k2), png(fr.a3), png(fr.over)];
-        if (fr.empty && !emptyPngs) emptyPngs = files;
-        for (let j = 0; j < 4; j++) fs.writeFileSync(path.join(dir, `g${parts[j]}_${String(i).padStart(4, '0')}.png`), files[j]);
+        const empty = drawFrost(fctx, glay, i / GLASS_FPS);
+        const png = empty && emptyPng ? emptyPng : frameC.toBuffer('image/png');
+        if (empty && !emptyPng) emptyPng = png;
+        fs.writeFileSync(path.join(dir, `gf_${String(i).padStart(4, '0')}.png`), png);
       }
-      markInputs = parts.flatMap((part) => ['-loop', '1', '-framerate', String(GLASS_FPS), '-i', path.join(dir, `g${part}_%04d.png`)]);
-      glassFilterText = glassFilter({ boxW: glay.boxW, boxH: glay.boxH, xExpr: plan.xExpr, yExpr: plan.yExpr, inputs: { maps: 1, k2: 2, a3: 3, over: 4 } });
+      markInputs = ['-loop', '1', '-framerate', String(GLASS_FPS), '-i', path.join(dir, 'gf_%04d.png')];
+      glassFilterText = glassFilter({ boxW: glay.boxW, boxH: glay.boxH, xExpr: plan.xExpr, yExpr: plan.yExpr, blur: plan.blur });
     } else {
       writeMarkFrames(lay, true, dir, 'r', style);
       writeMarkFrames(lay, false, dir, 'l', style);
