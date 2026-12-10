@@ -210,18 +210,15 @@ var drawFrost = (c, lay, tc, makeCanvas) => {
       const a = smooth(0.4, 0.6, fa);
       shade[i] = a;
       if (a <= 2e-3 && fa < 0.38) continue;
-      const rim = smooth(0.4, 0.48, fa) * (1 - smooth(0.48, 0.62, fa));
       const logo = fg[i] / Math.max(fa, 1e-4);
       const bodyA = a * Math.min(0.85, lerp(0.3, 0.16, v) + 0.45 * st.liquid);
       const r = lerp(255, lerp(205, 70, v), logo);
       const g = lerp(255, lerp(255, 225, v), logo);
       const b = lerp(255, lerp(225, 140, v), logo);
-      const rimA = rim * lerp(0.95, 0.45, v);
-      const A = bodyA + rimA * (1 - bodyA);
-      o[i * 4] = Math.round((r * bodyA + 255 * rimA * (1 - bodyA)) / Math.max(A, 1e-4));
-      o[i * 4 + 1] = Math.round((g * bodyA + 255 * rimA * (1 - bodyA)) / Math.max(A, 1e-4));
-      o[i * 4 + 2] = Math.round((b * bodyA + 255 * rimA * (1 - bodyA)) / Math.max(A, 1e-4));
-      o[i * 4 + 3] = Math.round(A * 255);
+      o[i * 4] = Math.round(r);
+      o[i * 4 + 1] = Math.round(g);
+      o[i * 4 + 2] = Math.round(b);
+      o[i * 4 + 3] = Math.round(bodyA * 255);
     }
   }
   const sh = new Float32Array(shade);
