@@ -82,18 +82,22 @@ var frostState = (lay, tc, t = tc) => {
   const cx = x0 + lay.R;
   const cy = y0 + lay.R + Math.sin(t * 2.1) * lay.R * 0.04;
   const tx = x0 + lay.R * 2 + lay.gap;
-  const fromX = cx - lay.R * 0.9;
+  const fromX = cx - lay.R * 0.3;
   const line = (d) => {
     const k = clamp((out - d) / (1 - d), 0, 1);
-    return { k, x: lerp(fromX, tx, eOut(k)), sx: lerp(0.6, 1, k), sy: lerp(0.8, 1, eOut(k)), alpha: clamp(k * 1.6, 0, 1) };
+    return { k, x: lerp(fromX, tx, k), sx: lerp(0.6, 1, k), sy: lerp(0.75, 1, eOut(k)) };
   };
+  const liquid = Math.max(1 - prog(tc, 0.9, 1.5), prog(left, 1, 0.2));
   return {
     pop,
     out,
     cx,
     cy,
     y0,
-    /** the letters show right of the logo's middle (they slide out from under it) */
+    liquid,
+    /** how soft the shapes are (a gaussian, in the layout's pixels) before they are cut at half strength */
+    sigma: lay.u / 100 * (2.5 + liquid * 9),
+    /** the letters come out of the logo's middle */
     revealX: cx,
     logo: pop > 0.01 ? logoPoints(lay.R * pop, t) : null,
     brand: { ...line(0), base: y0 + lay.h * 0.56 },
@@ -107,82 +111,135 @@ var pointsToPath = (pts, dx, dy) => {
   for (let i = 0; i < pts.length; i++) d += `${i ? "L" : "M"}${(pts[i][0] + dx).toFixed(1)} ${(pts[i][1] + dy).toFixed(1)}`;
   return `${d}Z`;
 };
-var drawFrost = (c, lay, tc) => {
+var boxesFor = (sigma) => {
+  const n = 3;
+  const wIdeal = Math.sqrt(12 * sigma * sigma / n + 1);
+  let wl = Math.floor(wIdeal);
+  if (wl % 2 === 0) wl--;
+  const wu = wl + 2;
+  const mm = Math.round((12 * sigma * sigma - n * wl * wl - 4 * n * wl - 3 * n) / (-4 * wl - 4));
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(Math.max(0, Math.round(((i < mm ? wl : wu) - 1) / 2)));
+  return out;
+};
+var boxPass = (src, dst, w, h, r, horizontal) => {
+  const len = horizontal ? w : h;
+  const lines = horizontal ? h : w;
+  const step = horizontal ? 1 : w;
+  const inv = 1 / (2 * r + 1);
+  for (let l = 0; l < lines; l++) {
+    const base = horizontal ? l * w : l;
+    let acc = 0;
+    for (let i = -r; i <= r; i++) acc += src[base + clamp(i, 0, len - 1) * step];
+    for (let i = 0; i < len; i++) {
+      dst[base + i * step] = acc * inv;
+      acc += src[base + clamp(i + r + 1, 0, len - 1) * step] - src[base + clamp(i - r, 0, len - 1) * step];
+    }
+  }
+};
+var gaussBlur = (a, w, h, sigma, tmp) => {
+  if (sigma < 0.35) return;
+  for (const r of boxesFor(sigma)) {
+    if (r < 1) continue;
+    boxPass(a, tmp, w, h, r, true);
+    boxPass(tmp, a, w, h, r, false);
+  }
+};
+var smooth = (a, b, x) => {
+  const k = clamp((x - a) / (b - a), 0, 1);
+  return k * k * (3 - 2 * k);
+};
+var drawFrost = (c, lay, tc, makeCanvas) => {
   const st = frostState(lay, tc);
-  c.clearRect(0, 0, lay.boxW, lay.boxH);
+  const W = lay.boxW;
+  const H = lay.boxH;
+  c.clearRect(0, 0, W, H);
   if (st.empty) return true;
   const { u } = lay;
-  const logoPath = () => {
-    c.beginPath();
-    st.logo.forEach(([x, y], i) => i ? c.lineTo(st.cx + x, st.cy + y) : c.moveTo(st.cx + x, st.cy + y));
-    c.closePath();
-  };
-  const textPass = (paint) => {
-    for (const [ln, str, font, sp] of [
-      [st.brand, "NeyroTok", BRAND_FONT(u), -0.02 * u],
-      [st.nick, lay.nick, NICK_FONT(u * 0.5), 0]
-    ]) {
-      if (ln.k <= 0) continue;
-      c.save();
-      c.beginPath();
-      c.rect(st.revealX, 0, lay.boxW, lay.boxH);
-      c.clip();
-      c.globalAlpha = ln.alpha;
-      c.translate(ln.x, ln.base);
-      c.scale(ln.sx, ln.sy);
-      c.font = font;
-      setSpacing(c, sp);
-      paint(str, font, sp);
-      setSpacing(c, 0);
-      c.restore();
+  const mc = makeCanvas(W, H);
+  const mk = mc.getContext("2d");
+  mk.fillStyle = "#000";
+  mk.fillRect(0, 0, W, H);
+  mk.globalCompositeOperation = "lighter";
+  if (st.logo) {
+    mk.beginPath();
+    st.logo.forEach(([x, y], i) => i ? mk.lineTo(st.cx + x, st.cy + y) : mk.moveTo(st.cx + x, st.cy + y));
+    mk.closePath();
+    mk.fillStyle = "#00FF00";
+    mk.fill();
+  }
+  for (const [ln, str, font, sp] of [
+    [st.brand, "NeyroTok", BRAND_FONT(u), -0.02 * u],
+    [st.nick, lay.nick, NICK_FONT(u * 0.5), 0]
+  ]) {
+    if (ln.k <= 0) continue;
+    mk.save();
+    mk.beginPath();
+    mk.rect(st.revealX, 0, W, H);
+    mk.clip();
+    mk.translate(ln.x, ln.base);
+    mk.scale(ln.sx, ln.sy);
+    mk.font = font;
+    setSpacing(mk, sp);
+    mk.fillStyle = "#FF0000";
+    mk.fillText(str, 0, 0);
+    setSpacing(mk, 0);
+    mk.restore();
+  }
+  const N = W * H;
+  const src = mk.getImageData(0, 0, W, H).data;
+  const fr = new Float32Array(N);
+  const fg = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    fr[i] = src[i * 4] / 255;
+    fg[i] = src[i * 4 + 1] / 255;
+  }
+  const tmp = new Float32Array(N);
+  gaussBlur(fr, W, H, st.sigma, tmp);
+  gaussBlur(fg, W, H, st.sigma, tmp);
+  const out = c.createImageData(W, H);
+  const o = out.data;
+  const top = st.y0;
+  const bottom = st.y0 + lay.h;
+  const shade = new Float32Array(N);
+  for (let y = 0; y < H; y++) {
+    const v = clamp((y - top) / (bottom - top), 0, 1);
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const fa = fr[i] + fg[i];
+      const a = smooth(0.4, 0.6, fa);
+      shade[i] = a;
+      if (a <= 2e-3 && fa < 0.38) continue;
+      const rim = smooth(0.4, 0.48, fa) * (1 - smooth(0.48, 0.62, fa));
+      const logo = fg[i] / Math.max(fa, 1e-4);
+      const bodyA = a * lerp(0.74, 0.5, v);
+      const r = lerp(255, lerp(205, 70, v), logo);
+      const g = lerp(255, lerp(255, 225, v), logo);
+      const b = lerp(255, lerp(225, 140, v), logo);
+      const rimA = rim * lerp(0.95, 0.45, v);
+      const A = bodyA + rimA * (1 - bodyA);
+      o[i * 4] = Math.round((r * bodyA + 255 * rimA * (1 - bodyA)) / Math.max(A, 1e-4));
+      o[i * 4 + 1] = Math.round((g * bodyA + 255 * rimA * (1 - bodyA)) / Math.max(A, 1e-4));
+      o[i * 4 + 2] = Math.round((b * bodyA + 255 * rimA * (1 - bodyA)) / Math.max(A, 1e-4));
+      o[i * 4 + 3] = Math.round(A * 255);
     }
-  };
-  const far = lay.boxW * 4;
-  c.save();
-  c.shadowColor = "rgba(0,0,0,0.30)";
-  c.shadowBlur = u * 0.35;
-  c.shadowOffsetX = far;
-  c.shadowOffsetY = u * 0.07;
-  c.fillStyle = "#000";
-  c.translate(-far, 0);
-  if (st.logo) {
-    logoPath();
-    c.fill();
   }
-  textPass((str) => c.fillText(str, 0, 0));
-  c.restore();
-  c.save();
-  c.globalCompositeOperation = "destination-out";
-  if (st.logo) {
-    logoPath();
-    c.fill();
+  const sh = new Float32Array(shade);
+  gaussBlur(sh, W, H, u * 0.18, tmp);
+  const dy = Math.round(u * 0.07);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const s = y - dy >= 0 ? sh[(y - dy) * W + x] : 0;
+      const sa = clamp(s, 0, 1) * 0.34 * (1 - shade[i]);
+      if (sa <= 2e-3) continue;
+      const A = o[i * 4 + 3] / 255;
+      const nA = A + sa * (1 - A);
+      for (let ch = 0; ch < 3; ch++) o[i * 4 + ch] = Math.round(o[i * 4 + ch] * A / Math.max(nA, 1e-4));
+      o[i * 4 + 3] = Math.round(nA * 255);
+    }
   }
-  textPass((str) => c.fillText(str, 0, 0));
-  c.restore();
-  const body = c.createLinearGradient(0, st.y0, 0, st.y0 + lay.h);
-  body.addColorStop(0, "rgba(255,255,255,0.52)");
-  body.addColorStop(1, "rgba(255,255,255,0.22)");
-  const rim = c.createLinearGradient(0, st.y0, 0, st.y0 + lay.h);
-  rim.addColorStop(0, "rgba(255,255,255,0.92)");
-  rim.addColorStop(1, "rgba(255,255,255,0.32)");
-  if (st.logo) {
-    const lg = c.createLinearGradient(0, st.cy - lay.R, 0, st.cy + lay.R);
-    lg.addColorStop(0, "rgba(205,255,225,0.60)");
-    lg.addColorStop(1, "rgba(0,232,93,0.32)");
-    logoPath();
-    c.fillStyle = lg;
-    c.fill();
-    c.lineWidth = Math.max(1, u * 0.05);
-    c.strokeStyle = rim;
-    c.stroke();
-  }
-  textPass((str) => {
-    c.fillStyle = body;
-    c.fillText(str, 0, 0);
-    c.lineWidth = Math.max(0.8, u * 0.035);
-    c.strokeStyle = rim;
-    c.strokeText(str, 0, 0);
-  });
+  c.putImageData(out, 0, 0);
   if (st.wordmark) {
     const wm = st.wordmark;
     c.save();

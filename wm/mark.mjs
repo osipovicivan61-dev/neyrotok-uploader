@@ -114,7 +114,7 @@ export async function watermarkVideo(input, user, aspectHint = '9:16', onProgres
       let emptyPng = null;
       const n = glassFrameCount();
       for (let i = 0; i < n; i++) {
-        const empty = drawFrost(fctx, glay, i / GLASS_FPS);
+        const empty = drawFrost(fctx, glay, i / GLASS_FPS, (w, h) => createCanvas(w, h));
         const png = empty && emptyPng ? emptyPng : frameC.toBuffer('image/png');
         if (empty && !emptyPng) emptyPng = png;
         fs.writeFileSync(path.join(dir, `gf_${String(i).padStart(4, '0')}.png`), png);
